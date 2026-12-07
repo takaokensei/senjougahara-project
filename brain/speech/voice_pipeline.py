@@ -25,6 +25,7 @@ from typing import Any
 
 from brain.agent.loop import AgentLoop
 from brain.bridge.client import BridgeClient
+from brain.agent.providers.base import ToolCall
 from brain.speech.audio_capture import AudioRecorder
 from brain.speech.hotkey import GlobalHotkeyListener
 from brain.speech.stt import STTEngine
@@ -33,6 +34,79 @@ from brain.speech.wake_phrase import contains_wake_phrase, estimate_audio_durati
 from brain.speech.wakeword import WakeWordDetector
 
 logger = logging.getLogger(__name__)
+
+
+def get_tool_pre_announcement(tool_name: str, arguments: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """
+    Produce in-character Japanese speech, Portuguese subtitle caption, emotion and animation
+    to announce a tool action before it executes on screen.
+    """
+    if tool_name == "browser_navigate":
+        url = str(arguments.get("url", "")).lower()
+        if "google" in url:
+            target = "Google"
+        elif "youtube" in url:
+            target = "YouTube"
+        elif "github" in url:
+            target = "GitHub"
+        elif "chatgpt" in url or "openai" in url:
+            target = "ChatGPT"
+        elif "wikipedia" in url:
+            target = "Wikipedia"
+        else:
+            m = re.search(r"https?://(?:www\.)?([^/]+)", url)
+            target = m.group(1).capitalize() if m else "o navegador"
+
+        jp = f"了解したわ。{target}を開くわね。"
+        pt = f"Entendido. Vou abrir o {target} para você."
+        return (jp, pt, "neutral", "wave")
+
+    elif tool_name == "launch_app":
+        app = str(arguments.get("app_name", "")).strip().lower()
+        if "notepad" in app:
+            target_pt = "o Bloco de Notas"
+            target_jp = "Notepad"
+        elif "calc" in app:
+            target_pt = "a Calculadora"
+            target_jp = "電卓"
+        elif "code" in app or "vscode" in app:
+            target_pt = "o VS Code"
+            target_jp = "VS Code"
+        elif "brave" in app:
+            target_pt = "o Brave"
+            target_jp = "Brave"
+        elif "chrome" in app:
+            target_pt = "o Chrome"
+            target_jp = "Chrome"
+        else:
+            target_pt = app.capitalize()
+            target_jp = app.capitalize()
+
+        jp = f"了解したわ。{target_jp}を起動するわね。"
+        pt = f"Entendido. Vou abrir {target_pt} para você."
+        return (jp, pt, "neutral", "wave")
+
+    elif tool_name == "write_note":
+        jp = "了解したわ。メモを取るわね。"
+        pt = "Entendido. Vou anotar isso no Bloco de Notas para você."
+        return (jp, pt, "neutral", "pose")
+
+    elif tool_name == "quick_search":
+        jp = "調べてみるわね。"
+        pt = "Vou pesquisar sobre isso para você."
+        return (jp, pt, "neutral", "pose")
+
+    elif tool_name == "take_screenshot":
+        jp = "画面を確認するわね。"
+        pt = "Vou analisar a sua tela."
+        return (jp, pt, "neutral", "pose")
+
+    elif tool_name == "run_command":
+        jp = "コマンドを実行するわね。"
+        pt = "Vou executar o comando no terminal."
+        return (jp, pt, "neutral", "pose")
+
+    return None
 
 
 class VoicePipeline:
@@ -58,9 +132,15 @@ class VoicePipeline:
         self.conversation_history: list[dict[str, Any]] = []
         self._is_processing = False
         self._suppress_wakeword_until: float = 0.0
+        self._announced_tools_in_turn: list[str] = []
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wakeword_task: asyncio.Task | None = None
         self._stopped = False
+
+        # Connect pre-tool announcement callback into the agent loop
+        if hasattr(self.agent, "_on_tool_start"):
+            self.agent._on_tool_start = self.on_tool_start
+
 
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """Start listening for activation triggers."""
@@ -144,6 +224,56 @@ class VoicePipeline:
         except Exception as exc:
             logger.warning("Wake-word listener unavailable (%s). Continuing with hotkey only.", exc)
 
+    async def on_tool_start(self, tool_call: ToolCall) -> None:
+        """Announce an action before the tool runs so speech + subtitle precede the UI change."""
+        announcement = get_tool_pre_announcement(tool_call.tool_name, tool_call.arguments)
+        if not announcement:
+            return
+
+        jp_text, pt_caption, emotion, animation = announcement
+        logger.info("[PRE-ANNOUNCE ACTION] %s -> %s (%s)", tool_call.tool_name, jp_text, pt_caption)
+
+        audio_result = None
+        try:
+            audio_result = await self.tts.speak(
+                text=jp_text,
+                emotion=emotion,
+                animation=animation,
+            )
+        except Exception as tts_exc:
+            logger.debug("Pre-tool TTS synthesis error: %s", tts_exc)
+
+        wav_path = audio_result.get("wav_path") if audio_result else None
+        audio_url = audio_result.get("audio_url") if audio_result else None
+
+        # Display subtitle & lip-sync on avatar
+        try:
+            await self.bridge.speak(
+                text=jp_text,
+                emotion=emotion,
+                animation=animation,
+                audio_url=audio_url,
+                priority="normal",
+                caption=pt_caption,
+            )
+        except Exception as bridge_exc:
+            logger.debug("Pre-tool bridge speak error: %s", bridge_exc)
+
+        # Local audio playback fallback
+        if wav_path and Path(wav_path).exists():
+            try:
+                import winsound
+                winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+            except Exception as play_exc:
+                logger.debug("Pre-tool audio playback error: %s", play_exc)
+
+        self._announced_tools_in_turn.append(tool_call.tool_name)
+
+        # Calculate speech duration and pause briefly so she speaks before the window pops up
+        duration = estimate_audio_duration_seconds(jp_text, wav_path)
+        self._suppress_wakeword_until = time.monotonic() + duration + 0.6
+        await asyncio.sleep(min(1.2, duration * 0.7))
+
     async def handle_activation(self, source: str = "hotkey") -> None:
         """Execute a full voice interaction turn."""
         if self._is_processing:
@@ -151,6 +281,7 @@ class VoicePipeline:
             return
 
         self._is_processing = True
+        self._announced_tools_in_turn = []
         logger.info("Voice pipeline activated via: %s", source)
 
         # Pre-emptively suppress any self-trigger during the full turn duration.
@@ -185,7 +316,7 @@ class VoicePipeline:
             # 4. Notify avatar: THINKING
             await self.bridge.set_state("THINKING", reason="Processing user utterance")
 
-            # 5. Run agent loop
+            # 5. Run agent loop (will trigger on_tool_start before executing tools)
             structured = await self.agent.process(user_text, self.conversation_history)
             self.conversation_history.append({"role": "user", "content": user_text})
             self.conversation_history.append({"role": "assistant", "content": structured.text})
@@ -193,6 +324,18 @@ class VoicePipeline:
                 self.conversation_history[:] = self.conversation_history[-40:]
 
             logger.info("[AGENT RESPONSE] %s (emotion=%s, anim=%s)", structured.text[:80], structured.emotion.value, structured.animation)
+
+            # If an action tool was already pre-announced (spoken + subtitled before execution)
+            # and was a standard action (e.g. browser_navigate, launch_app, write_note),
+            # we don't repeat redundant speech. For search/informational tools, we speak the result.
+            action_tools_announced = {"browser_navigate", "launch_app", "write_note"}
+            has_action_announcement = any(t in action_tools_announced for t in self._announced_tools_in_turn)
+            has_search_announcement = "quick_search" in self._announced_tools_in_turn
+
+            if has_action_announcement and not has_search_announcement:
+                logger.info("Action tool was pre-announced before execution. Turn complete.")
+                await self.bridge.set_state("IDLE")
+                return
 
             # 6. Synthesize TTS
             audio_result = None
@@ -226,7 +369,6 @@ class VoicePipeline:
             else:
                 logger.debug("Acoustic echo suppression active for fixed 2.0s (TTS unavailable)")
 
-
             caption_text = structured.portuguese_translation
             if not caption_text:
                 m_cap = re.search(r"\(([^)]+)\)", structured.text)
@@ -248,6 +390,7 @@ class VoicePipeline:
                     winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
                 except Exception as play_exc:
                     logger.debug("Voice pipeline audio playback error: %s", play_exc)
+
 
         except Exception as exc:
             logger.error("Voice pipeline error: %s", exc, exc_info=True)

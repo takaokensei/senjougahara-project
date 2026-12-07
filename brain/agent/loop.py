@@ -48,12 +48,16 @@ class AgentLoop:
         system_prompt: str,
         emergency_controller: EmergencyController | None = None,
         personality_model: Any | None = None,
+        on_tool_start: Any | None = None,
     ) -> None:
         self._provider = provider
         self._permissions = permission_engine
         self._system_prompt = system_prompt
         self._emergency = emergency_controller
         self._personality_model = personality_model
+        self._on_tool_start = on_tool_start
+
+
 
     async def process(
         self,
@@ -167,9 +171,19 @@ class AgentLoop:
                 "is_error": True,
             }
 
+        # Pre-execution announcement hook (e.g. vocalize intent before window pops up)
+        if self._on_tool_start is not None:
+            try:
+                res = self._on_tool_start(tool_call)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:
+                logger.debug("on_tool_start hook error: %s", exc)
+
         try:
             result = await registry.dispatch(tool_name, arguments)
             return {"result": result, "is_error": False}
+
         except Exception as exc:
             logger.error("Tool %s raised: %s", tool_name, exc)
             return {"result": f"Tool error: {exc}", "is_error": True}
